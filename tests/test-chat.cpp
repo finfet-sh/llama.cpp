@@ -1426,6 +1426,11 @@ class peg_test_builder {
         return *this;
     }
 
+    peg_test_builder & chat_template_kwarg(const std::string & name, const std::string & value) {
+        tc_.params.chat_template_kwargs[name] = value;
+        return *this;
+    }
+
     peg_test_builder & is_partial(bool val) {
         tc_.is_partial = val;
         return *this;
@@ -5722,6 +5727,76 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .continue_final_message(COMMON_CHAT_CONTINUATION_REASONING)
             .expect_reasoning("I'm thinking")
             .expect_content("Hello, world!\nWhat's up?")
+            .run();
+    }
+
+    // Nanbeige 4.2 - runtime-selectable JSON/XML tool calls in <tool_call> wrappers.
+    {
+        auto tst = peg_tester("models/templates/Nanbeige-Nanbeige4.2-3B.jinja", detailed_debug);
+
+        // Assistant prose before a JSON tool call remains content.
+        tst.test(
+               "I'll install the dependencies first.\n"
+               "<tool_call>\n"
+               R"({"name":"run_in_terminal","arguments":{"command":"uv sync"}})"
+               "\n</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .chat_template_kwarg("tool_call_format", "\"json\"")
+            .tools({ run_in_terminal_tool })
+            .expect(message_with_content_and_tool_call(
+                "I'll install the dependencies first.\n", "run_in_terminal", R"({"command":"uv sync"})"))
+            .run();
+
+        // The default XML format accepts multiline string values.
+        tst.test(
+               "<tool_call>\n"
+               "<function=edit>\n"
+               "<parameter=filename>\n/Users/zach/code/nanbeige/chat/pyproject.toml\n</parameter>\n"
+               "<parameter=oldString>\nold value\n</parameter>\n"
+               "<parameter=newString>\n[project]\nname = \"openai-cli-chat\"\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ edit_tool })
+            .expect_tool_calls({
+                { "edit",
+                  R"({"filename":"/Users/zach/code/nanbeige/chat/pyproject.toml","oldString":"old value","newString":"[project]\nname = \"openai-cli-chat\""})",
+                  {} },
+            })
+            .run();
+
+        tst.test(
+               "I need to inspect the directory.</think>\n\n"
+               "I'll list its files.\n"
+               "<tool_call>\n"
+               R"({"name":"run_in_terminal","arguments":{"command":"ls -la"}})"
+               "\n</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .chat_template_kwarg("tool_call_format", "\"json\"")
+            .tools({ run_in_terminal_tool })
+            .expect(message_with_reasoning_content_and_multiple_tool_calls(
+                "I need to inspect the directory.", "I'll list its files.\n",
+                { { "run_in_terminal", R"({"command":"ls -la"})" } }))
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               R"({"name":"run_in_terminal","arguments":{"command":"pwd"}})"
+               "\n</tool_call>\n"
+               "<tool_call>\n"
+               R"({"name":"run_in_terminal","arguments":{"command":"ls"}})"
+               "\n</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .chat_template_kwarg("tool_call_format", "\"json\"")
+            .tools({ run_in_terminal_tool })
+            .expect_tool_calls({
+                { "run_in_terminal", R"({"command":"pwd"})", {} },
+                { "run_in_terminal", R"({"command":"ls"})", {} },
+            })
             .run();
     }
 }

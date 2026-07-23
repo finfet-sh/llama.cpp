@@ -2397,6 +2397,171 @@ static void trim_all_content(std::vector<common_chat_msg> & messages) {
 
 }
 
+// Nanbeige 4.2 format:
+// - Reasoning: <think>{reasoning}</think> (always present in the generation prompt)
+// - Tool calls: one or more <tool_call> sections, in JSON or XML depending on
+//   the runtime tool_call_format template argument.
+//
+// The differential autoparser analyzes the template's default XML branch, so it
+// cannot reliably parse the JSON branch selected by --chat-template-kwargs.
+static common_chat_params common_chat_params_init_nanbeige(const common_chat_template &          tmpl,
+                                                           const autoparser::generation_params & inputs) {
+    common_chat_params data;
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking = true;
+    data.preserved_tokens  = {
+        "<tool_call>",
+        "</tool_call>",
+        "<function=",
+        "</function>",
+        "<parameter=",
+        "</parameter>",
+        "<think>",
+        "</think>",
+    };
+
+    data.thinking_start_tag = "<think>";
+    data.thinking_end_tag   = "</think>";
+
+    data.message_delimiters = {
+        { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
+        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" },
+        { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
+        { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
+    };
+
+    const auto format_it = inputs.extra_context.find("tool_call_format");
+    const bool json_tool_calls = format_it != inputs.extra_context.end() && format_it->is_string() &&
+                                 format_it->get<std::string>() == "json";
+    const bool has_tools = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    const bool extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    const bool include_grammar = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+
+    if (inputs.has_continuation()) {
+        const auto & msg = inputs.continue_msg;
+
+        data.generation_prompt = "<|im_start|>assistant\n<think>\n" + msg.reasoning_content;
+        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+            data.generation_prompt += "\n</think>\n\n" + msg.render_content();
+        }
+
+        data.prompt += data.generation_prompt;
+    }
+
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        auto generation_prompt = p.literal("<|im_start|>assistant\n");
+
+        auto reasoning = p.eps();
+        if (extract_reasoning) {
+            reasoning = ("<think>" << p.reasoning(p.until("</think>")) << "</think>") + p.space();
+        }
+
+        if (has_response_format) {
+            return generation_prompt + reasoning + p.content(p.schema(p.json(), "response-format", inputs.json_schema));
+        }
+
+        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            const auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+            const auto max_calls = inputs.parallel_tool_calls ? -1 : 1;
+            const auto content = p.content(p.until("<tool_call>"));
+            const auto build_tool_calls = [&](const common_peg_parser & one_tool_call) {
+                return p.trigger_rule("tool-call", p.repeat(one_tool_call + p.space(), min_calls, max_calls));
+            };
+
+            if (json_tool_calls) {
+                auto tool_choice = p.choice();
+                foreach_function(inputs.tools, [&](const json & tool) {
+                    const auto & function = tool.at("function");
+                    const std::string name = function.at("name");
+                    const auto params = function.contains("parameters") ? function.at("parameters") : json::object();
+
+                    auto function_call = p.tool(
+                        p.tool_open(p.literal("{") + p.space()) +
+                        p.literal("\"name\"") + p.space() + p.literal(":") + p.space() +
+                        p.atomic(p.literal("\"") + p.tool_name(p.literal(name)) + p.literal("\"")) +
+                        p.space() + p.literal(",") + p.space() +
+                        p.literal("\"arguments\"") + p.space() + p.literal(":") + p.space() +
+                        p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", params)) +
+                        p.space() + p.tool_close(p.literal("}")));
+                    tool_choice |= p.rule("tool-" + name, function_call);
+                });
+                auto one_tool_call = p.literal("<tool_call>") + p.space() + tool_choice + p.space() + p.literal("</tool_call>");
+                return generation_prompt + reasoning + content + build_tool_calls(one_tool_call) + p.end();
+            } else {
+                auto tool_choice = p.choice();
+                foreach_function(inputs.tools, [&](const json & tool) {
+                    const auto & function = tool.at("function");
+                    const std::string name = function.at("name");
+                    auto params = function.contains("parameters") ? function.at("parameters") : json::object();
+
+                    auto args = p.eps();
+                    if (params.contains("properties") && params.at("properties").is_object() && !params.at("properties").empty()) {
+                        auto schema_info = common_schema_info();
+                        schema_info.resolve_refs(params);
+
+                        auto arg_choice = p.choice();
+                        for (const auto & [prop_name, prop_schema] : params.at("properties").items()) {
+                            common_peg_parser value = p.eps();
+                            if (schema_info.resolves_to_string(prop_schema)) {
+                                // Nanbeige puts the closing tag on its own line. Keep meaningful
+                                // internal newlines but consume that structural trailing newline.
+                                value = p.tool_arg_string_value(p.until_one_of({ "\n</parameter>", "</parameter>" }));
+                            } else {
+                                value = p.tool_arg_json_value(
+                                    p.schema(p.json(), "tool-" + name + "-arg-" + prop_name + "-schema", prop_schema, false));
+                            }
+
+                            auto arg = p.tool_arg(
+                                p.tool_arg_open(p.literal("<parameter=") + p.tool_arg_name(p.literal(prop_name)) + p.literal(">")) +
+                                p.space() + value + p.space() + p.tool_arg_close(p.literal("</parameter>")));
+                            arg_choice |= arg;
+                        }
+                        args = p.zero_or_more(arg_choice + p.space());
+                    }
+
+                    auto function_call = p.tool(
+                        p.tool_open(p.literal("<function=") + p.tool_name(p.literal(name)) + p.literal(">")) +
+                        p.space() + p.tool_args(args) + p.space() + p.tool_close(p.literal("</function>")));
+                    tool_choice |= p.rule("tool-" + name, function_call);
+                });
+
+                auto one_tool_call = p.literal("<tool_call>") + p.space() + tool_choice + p.space() + p.literal("</tool_call>");
+                return generation_prompt + reasoning + content + build_tool_calls(one_tool_call) + p.end();
+            }
+        }
+
+        return generation_prompt + reasoning + p.content(p.rest()) + p.end();
+    });
+
+    data.parser = parser.save();
+
+    if (include_grammar) {
+        data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto & function = tool.at("function");
+                auto schema = function.contains("parameters") ? function.at("parameters") : json::object();
+                builder.resolve_refs(schema);
+            });
+            if (has_response_format) {
+                auto schema = inputs.json_schema;
+                builder.resolve_refs(schema);
+            }
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+
+        data.grammar_triggers = {
+            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<tool_call>" },
+        };
+    }
+
+    return data;
+}
+
 // MiniCPM5 format:
 // - Reasoning: <think>{reasoning}</think> (optional)
 // - Tool calls: <function name="foo"><param name="bar">value</param></function>
@@ -2638,6 +2803,15 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         src.find("<param name=\"") != std::string::npos) {
         LOG_DBG("Using specialized template: MiniCPM5\n");
         return common_chat_params_init_minicpm5(tmpl, params);
+    }
+
+    // Nanbeige 4.2 has a runtime-selectable JSON/XML tool-call format.  Its default
+    // XML branch and compatibility JSON branch need separate explicit parsers.
+    if (src.find("tool_call_format if tool_call_format is defined else 'xml'") != std::string::npos &&
+        src.find("<function=example_function_name>") != std::string::npos &&
+        src.find("<parameter=example_parameter_1>") != std::string::npos) {
+        LOG_DBG("Using specialized template: Nanbeige 4.2\n");
+        return common_chat_params_init_nanbeige(tmpl, params);
     }
 
     return std::nullopt;
